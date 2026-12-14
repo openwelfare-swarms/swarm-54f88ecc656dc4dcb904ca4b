@@ -1,0 +1,28 @@
+diff --git a/skills/codex-advisor/scripts/advisor_consult.py b/skills/codex-advisor/scripts/advisor_consult.py
+index 3a51137dfbc4571f458ae954719c9d14b0c93aa6..a28c9d41afb96eeb33fff810e38fb76642f89936 100755
+--- a/skills/codex-advisor/scripts/advisor_consult.py
++++ b/skills/codex-advisor/scripts/advisor_consult.py
+@@ -226,14 +226,15 @@ _PREFLIGHT = (
+     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
+     "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
+     "Stay brief: profile once, write compact functional and `floor:` probes, verify once. "
+-    "Original is a baseline, never the target. Measure the operation as its production callers run it: their entry, arguments and state, from a fresh process. "
+-    "Attribute the dominant work to its cause — removing a smaller or unrelated term never excuses leaving the dominant cost. "
+-    "Measure real-size inputs at two scales (both active content and unused state) "
+-    "in exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads, footprint; no private helpers, never ban library calls), "
+-    "separating setup from hot distinct-input calls after warmup (no input-keyed cache). "
+-    "Eliminate every avoidable class (repeated store reads allowing a constant-cost freshness check, unused-data growth allowing modest margin, extra passes/rescans, per-item allocations): "
+-    "set `floor:` ceilings on total work/scaling strictly below original waste at minimum needed work (unless none remains). "
+-    "Print `WORKFLOW_COST=<count>`. Reply briefly with design and baseline vs floor counts."
++    "Original is a baseline, never the target. Measure production callers' entry, arguments and state from a fresh process, exercising requested and preserved paths at scale. "
++    "Attribute dominant work to its cause: smaller or unrelated wins never excuse leaving it. "
++    "Enforce independent hard budgets only for phases callers actually pay: setup/build, fresh-process first use (never drop as warmup), small-edit refresh, actual reuse (distinct inputs including sparse/unrelated misses; no input-keyed cache), persisted bytes. "
++    "Use exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads; no private helpers, never ban library calls; admit cheaper correct designs). "
++    "At two real scales vary unused state with fixed output; separately vary requested input/output to admit required growth. Derive per-phase ceilings, not a universal factor. "
++    "Charge shifted build/precompute/startup/import/storage work where paid without offsetting phases. "
++    "Eliminate waste (repeated store reads beyond a constant-cost freshness check, unused-data growth allowing modest margin, full rebuilds on small edits, extra passes/rescans, per-item allocations): "
++    "set `floor:` total/scaling ceilings strictly below original waste at minimum required work (unless none remains). "
++    "Print `WORKFLOW_COST=<count>` in the same unit before assertions. Reply briefly: design and baseline vs floor counts."
+ )
+ _DISPUTE = (
+     "Checkpoint Interface: the lead's dispute\n"
