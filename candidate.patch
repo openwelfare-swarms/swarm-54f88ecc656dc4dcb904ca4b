@@ -1,0 +1,378 @@
+diff --git a/hooks/lib/case_runner.py b/hooks/lib/case_runner.py
+index ea9916342449b57e9977d7d93bbf23aaa0b046d6..90c88f30a6455a7736cd30dab7efc9da82af646a 100644
+--- a/hooks/lib/case_runner.py
++++ b/hooks/lib/case_runner.py
+@@ -1,6 +1,7 @@
+ """Run the probes of `.workflow-probes/` on Git source trees and judge them: the one pass-or-fail decision."""
+ from __future__ import annotations
+ 
++from bisect import bisect_left
+ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import ExitStack
+ from functools import lru_cache, partial
+@@ -8,7 +9,7 @@ import hashlib
+ import json
+ import math
+ import os
+-from pathlib import Path, PurePosixPath
++from pathlib import Path
+ import re
+ import shutil
+ import stat
+@@ -18,13 +19,13 @@ import sys
+ import tempfile
+ import time
+ from types import SimpleNamespace
+-from typing import Callable, TypeVar
++from typing import Callable, Iterator, TypeVar
+ 
+ from . import SESSION_LOG, secure_dir
+ from ._workflow_db import WorkflowError, read_active
+-from .command_runner import _tail, join_streams, probe_command, run as _run
++from .command_runner import _tail, base_environment, join_streams, probe_command, run as _run
+ from .repo_identity import CanonicalRoot, RepoIdentity
+-from .state_store import _EXECUTION, _flock, _git, blob_reader, comparison_scope, repo_state_dir
++from .state_store import _EXECUTION, _flock, _git, atomic_write_bytes, blob_reader, comparison_scope, repo_state_dir
+ 
+ JsonObject = dict[str, object]
+ _Input = TypeVar("_Input")
+@@ -118,29 +119,46 @@ def _node_inputs(root: Path) -> list[tuple]:
+     return metadata
+ 
+ 
++def _matches(directory: Path, pattern: str) -> tuple[Path, ...]:
++    # Reuse directory listings across commands, not across directory changes.
++    try:
++        info = directory.stat()
++    except OSError:
++        # Like glob's intermediate directory check, skip inaccessible entries and symlink loops.
++        return ()
++    key = ("matches", directory, pattern, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
++    return _sample_input(key, lambda: tuple(directory.glob(pattern)))
++
++
+ def _rests_on(identity: RepoIdentity, words: list[str], environment: dict[str, str], probes: dict) -> str:
+     """What a run rests on beyond its tree and its command: the environment, the programs the command names and
+     their package folders. A recorded run is taken again only while this is unchanged. The programs are the
+     executable and each following word found on the search path, up to the first that is not: an option, an
+     assignment, a number, a probe file and a path of the checkout are passed over unlooked, because a word the
+     search path does not hold costs 40 ms on one of 80 folders."""
++    env = tuple(sorted(environment.items()))
++
+     def digest():
+-        search = os.pathsep.join(os.path.join(identity.root, entry) for entry in os.get_exec_path(environment))
+         programs = [_executable(identity, words[0], environment)]
+         for word in words[1:]:
+             if (os.sep in word or word[:1] in ("", *"-0123456789") or "=" in word or word.partition("::")[0] in probes
+                     or os.path.lexists(os.path.join(identity.root, word))):
+                 continue
+-            found = _sample_input(("which", word, search), lambda word=word: shutil.which(word, path=search))
+-            if found is None:
++            try:
++                programs.append(_executable(identity, word, environment))
++            except Unstartable:
+                 break
+-            programs.append(found)
+-        tools = [_tool_input(name) for name in programs]
++        tools = tuple(_tool_input(name) for name in programs)
+         roots = {root.parent.parent for name, target, _ in tools for root in (Path(name), Path(target))}
+-        packages = sorted({(str(path), path.stat().st_mtime_ns) for root in roots for path in root.glob("lib/python*/*-packages")})
+-        nodes = _sample_input(("node-packages", identity.root), lambda: _node_inputs(Path(identity.root)))
+-        return hashlib.sha256(json.dumps([sorted(environment.items()), tools, packages, nodes]).encode()).hexdigest()
+-    return _sample_input(("rests", identity.root, *words, *sorted(environment.items())), digest)
++        packages = tuple(sorted({(str(path), path.stat().st_mtime_ns) for root in roots
++                                 for lib in _matches(root / "lib", "python*") for path in _matches(lib, "*-packages")}))
++
++        def fingerprint():
++            nodes = _sample_input(("node-packages", identity.root), lambda: _node_inputs(Path(identity.root)))
++            return hashlib.sha256(json.dumps([env, tools, packages, nodes]).encode()).hexdigest()
++        return _sample_input(("toolchain", identity.root, env, tools, packages), fingerprint)
++
++    return _sample_input(("rests", identity.root, tuple(words), env), digest)
+ 
+ 
+ def _stamp(path: Path | str):
+@@ -191,11 +209,12 @@ def _write_entry(root: Path, name: str, mode: str, data: bytes, previous: int =
+     before = _stamp(path)
+     if before and stat.S_ISREG(before[0]):
+         previous = max(previous, before[3])
+-    for parent in reversed(path.parents):
+-        if parent.is_relative_to(root) and parent != root:
+-            if parent.is_symlink() or parent.exists() and not parent.is_dir():
+-                parent.unlink()
+-            parent.mkdir(exist_ok=True)
++    parent = root
++    for part in name.split("/")[:-1]:
++        parent = parent / part
++        if parent.is_symlink() or parent.exists() and not parent.is_dir():
++            parent.unlink()
++        parent.mkdir(exist_ok=True)
+     if path.is_dir() and not path.is_symlink():
+         remove_execution_tree(path)
+     elif path.is_symlink():
+@@ -693,7 +712,12 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
+         errors.append(f"{FOLDER}/.gitignore must hold only `*`, which keeps the folder out of Git")
+     manifest, others = manifest_lines(identity)
+     errors += [f"manifest line is no probe (change: COMMAND, kept: COMMAND or floor: COMMAND): {line}" for line in others]
+-    paths = sorted({str(path) for name in probes for path in (PurePosixPath(name), *PurePosixPath(name).parents)} - {"."})
++    paths = set(probes)
++    for name in probes:
++        parent = name.rpartition("/")[0]
++        while parent and parent not in paths:
++            paths.add(parent)
++            parent = parent.rpartition("/")[0]
+     for position, version in enumerate(versions if paths else ()):
+         owner = "a candidate file with other content" if position else "a file of the original"
+         for record in filter(None, _git(identity, "ls-tree", "-z", version, "--", *paths, env={"GIT_LITERAL_PATHSPECS": "1"}).split(b"\0")):
+@@ -707,22 +731,25 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
+     return folder, errors, probes, manifest
+ 
+ 
+-def _named_probes(identity: RepoIdentity, words: list[str], probes: dict) -> set[str]:
+-    """Probe files a command names directly or by a directory holding them, as written in the folder or laid over."""
+-    matched: set[str] = set()
++def _named_probes(identity: RepoIdentity, words: list[str], names: list[str]) -> Iterator[str]:
++    """Yield matching probe paths from sorted names, stopping at the first for existence checks."""
+     for word in words:
+         for value in {word, word.partition("=")[2]} - {""}:
+             path, deep = value.split("::", 1)[0].removeprefix(identity.root + "/"), False
+             if path.endswith("/..."):
+                 path, deep = path[:-4], True
+             path = os.path.normpath(path).removeprefix(FOLDER + "/") if path else ""
+-            if path in probes:
+-                matched.add(path)
+-            elif path not in ("", ".", FOLDER):
+-                matched.update(name for name in probes if name.startswith(path + "/"))
++            at = bisect_left(names, path)
++            if at < len(names) and names[at] == path:
++                yield path
+             elif path in (".", FOLDER):
+-                matched.update(name for name in probes if deep or path == FOLDER or "/" not in name)
+-    return matched
++                yield from (name for name in names if deep or path == FOLDER or "/" not in name)
++            elif path:
++                prefix = path + "/"
++                for i in range(bisect_left(names, prefix), len(names)):
++                    if not names[i].startswith(prefix):
++                        break
++                    yield names[i]
+ 
+ 
+ def _folder_probes(identity: RepoIdentity, folder: str) -> dict[str, tuple[str, str]]:
+@@ -740,12 +767,13 @@ def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
+     if not floors:
+         return
+     author_probes, read = _folder_probes(identity, author_folder), _reader(identity)
++    names = sorted(author_probes)
+     for command in floors:
+         try:
+             words, _ = probe_command(identity, command)
+         except ValueError:
+             continue
+-        for name in _named_probes(identity, words, author_probes):
++        for name in set(_named_probes(identity, words, names)):
+             mode, oid, target = *author_probes[name], folder_root / name
+             data = read(oid)
+             if not target.is_file() or target.is_symlink() or target.read_bytes() != data or bool(target.stat().st_mode & 0o111) != (mode == "100755"):
+@@ -804,18 +832,76 @@ def _cost(rows: list[JsonObject]) -> JsonObject:
+     return {"line": "; ".join(map(format_row, measured))}
+ 
+ 
++def _eligible(arm: JsonObject, original: bool) -> bool:
++    return arm["outcome"] == "passed" or arm["outcome"] == "failed" and original
++
++
+ def _reusable(identity: RepoIdentity, held: JsonObject | None, version: str, original: str,
+               folder: str, probes: dict[str, tuple[str, str]], words: list[str]) -> bool:
+-    if not held or not (held["outcome"] == "passed" or held["outcome"] == "failed" and version == original):
++    if not held or not _eligible(held, version == original):
+         return False
+     prev_folder = held.get("folder")
+     if prev_folder == folder or not isinstance(prev_folder, str):
+         return prev_folder == folder
+-    prev_probes = _folder_probes(identity, prev_folder)
+-    if any(probes.get(name) != value for name, value in prev_probes.items()):
++
++    def compare():
++        prior = _folder_probes(identity, prev_folder)
++        if any(probes.get(name) != value for name, value in prior.items()):
++            return None
++        if len(prior) == len(probes):
++            return (), ()
++        return sorted(prior), sorted(name for name in probes if name not in prior)
++
++    delta = _sample_input(("probe-delta", identity.root, prev_folder, folder), compare)
++    if delta is None:
+         return False
+-    added = {name: value for name, value in probes.items() if name not in prev_probes}
+-    return not added or bool(_named_probes(identity, words, prev_probes)) and not _named_probes(identity, words, added)
++    prior, added = delta
++    return not added or any(_named_probes(identity, words, prior)) and not any(_named_probes(identity, words, added))
++
++
++def _resume_comparisons(scope, cache: Path):
++    """One checkpoint for the pass lock's lifetime: review and repair share it."""
++    path = cache / "interrupted.json"
++    exists = path.is_file()
++    saved = json.loads(path.read_bytes()) if exists else {}
++    batches = []
++
++    def finish():
++        # The pool has drained; only this attempt's eligible arms survive interruption.
++        finished = {}
++        if scope.get("judging"):
++            for before, after, pending, reused, rows in batches:
++                finished.update(reused)
++                unseen = set()
++                for row in rows:
++                    keys = row.get("keys") or [a["key"] for a in row.get("arms", ())]
++                    if not keys and "verdict" not in row:
++                        unseen.add(row["command"])
++                    for key in keys:
++                        original = key == keys[0]
++                        laid = before if original else after
++                        if key in saved and saved[key]["laid"] == laid:
++                            finished[key] = saved[key]
++                        if key not in pending:
++                            continue
++                        finished.pop(key, None)
++                        future = pending[key]
++                        if not future.done() or future.cancelled() or future.exception() is not None:
++                            continue
++                        arm = future.result()
++                        if _eligible(arm, original):
++                            finished[key] = {"laid": laid, "arm": arm, "command": row["command"]}
++                # A second cancellation can arrive before all commands are visited.
++                if unseen:
++                    finished.update((k, v) for k, v in saved.items()
++                                    if v["laid"] in (before, after) and v["command"] in unseen)
++        if finished:
++            atomic_write_bytes(path, json.dumps(finished).encode())
++        elif exists:
++            path.unlink()
++
++    scope["resources"].callback(finish)
++    return saved, batches
+ 
+ 
+ @comparison_scope()
+@@ -838,18 +924,27 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
+             rows.append({"kind": kind, "command": command})
+     document = {"original": original, "tree": tree, "folder": folder, "errors": errors, "rows": rows}
+     # what a run rests on in its checkout: the version, and each probe file beside it
+-    laid = {version: hashlib.sha256(json.dumps([version, sorted(probes.items())]).encode()).hexdigest() for version in versions}
+     if errors:
+         return {**document, "rows": [], "cost": {}, "approvable": False, "green": False}
++    inputs = sorted(probes.items())
++    laid = {version: hashlib.sha256(json.dumps([version, inputs]).encode()).hexdigest() for version in versions}
+     if cache is not None and "cache_root" not in scope:  # this pass's kept trees, held under its lock
+         scope["resources"].enter_context(_flock(secure_dir(cache).with_suffix(".lock")))
+         scope.update(cache_root=cache, finish=_finish_kept_trees, kept=dict(zip(laid.values(), (cache / "original", cache / "candidate"))))
++        scope["resume"] = _resume_comparisons(scope, cache)
+     known = {arm["key"]: arm for row in previous for arm in row.get("arms", ())}
+-    pending, alone = {}, {}
++    pending, alone, reused = {}, {}, {}
++    interrupted = {}
++    if cache is not None and cache == scope["cache_root"]:
++        interrupted, batches = scope["resume"]
++        batches.append((laid[original], laid[tree], pending, reused, rows))
++        scope["judging"] = True
++    names = [name for name, _ in inputs]
++    base = base_environment()
+     for row in rows:
+         try:
+-            words, environment = probe_command(identity, row["command"])
+-            row["named"] = bool(_named_probes(identity, words, probes))
++            words, environment = probe_command(identity, row["command"], base=base)
++            row["named"] = row["kind"] not in ("change", None) or any(_named_probes(identity, words, names))
+             if row["kind"] == "change" and not row["named"]:
+                 raise Unstartable(NAMES_NONE)
+             rests = _rests_on(identity, words, environment, probes)
+@@ -858,8 +953,14 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
+             continue
+         row["keys"] = [hashlib.sha256(json.dumps([version, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest() for version in (original, tree)]
+         for key, version in zip(row["keys"], (original, tree)):
++            recovered = interrupted.pop(key, None) if interrupted else None
+             if key in pending or _reusable(identity, known.get(key), version, original, folder, probes, words):
+                 continue
++            # Only a judgment, not a checkpoint, can authorize reuse across added files.
++            if recovered and recovered["laid"] == laid[version] and _eligible(recovered["arm"], version == original):
++                reused[key] = recovered
++                known[key] = {**recovered["arm"], "key": key, "folder": folder}
++                continue
+             state = _prepared_tree(identity, scope, laid[version], version, probes)
+             if scope["pool"] is None:
+                 cpus = sorted(os.sched_getaffinity(0))
+@@ -881,11 +982,13 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
+         named = row.pop("named", False)
+         if "keys" not in row:
+             continue
+-        arms = [{**pending[key].result(), "key": key, "folder": folder} if key in pending else known[key] for key in row.pop("keys")]
++        arms = [{**pending[key].result(), "key": key, "folder": folder} if key in pending else known[key] for key in row["keys"]]
+         if row["kind"] is None and arms[0]["outcome"] != "incomplete":
+             row["kind"] = "kept" if arms[0]["outcome"] == "passed" else "change"
+         row.update(arms=arms, **({"verdict": "fail", "version": "original", "why": NAMES_NONE} if row["kind"] == "change" and not named
+                                  else verdict(row["kind"], *arms)))
++        del row["keys"]
+     cost = _cost(rows)
++    scope["judging"] = False
+     return {**document, "cost": cost, "approvable": all(row["verdict"] == "pass" or row["version"] == "candidate" for row in rows),
+             "green": all(row["verdict"] == "pass" for row in rows)}
+diff --git a/hooks/lib/command_runner.py b/hooks/lib/command_runner.py
+index 1a5490688fd6067418ce32b4d79773c21bea7556..9d1fa08286c9c98151974901139a8940827e79cd 100644
+--- a/hooks/lib/command_runner.py
++++ b/hooks/lib/command_runner.py
+@@ -38,14 +38,14 @@ def base_environment() -> dict[str, str]:
+             "SHLVL": "0", "PYTHONDONTWRITEBYTECODE": ""}
+ 
+ 
+-def probe_command(identity: RepoIdentity, text: str) -> tuple[list[str], dict[str, str]]:
++def probe_command(identity: RepoIdentity, text: str, *, base: dict[str, str] | None = None) -> tuple[list[str], dict[str, str]]:
+     """A probe's words after its leading NAME=VALUE assignments, and the environment it runs in: the caller's without
+     what the workflow owns, then the assignments, the checkout first on the import path. No shell reads the words."""
+     words = shlex.split(text)
+     leading = next((index for index, word in enumerate(words) if not _ASSIGN_RE.match(word)), len(words))
+     if leading == len(words):
+         raise ValueError("a probe command names an executable")
+-    environment = base_environment() | dict(word.split("=", 1) for word in words[:leading])
++    environment = (base_environment() if base is None else base) | dict(word.split("=", 1) for word in words[:leading])
+     environment["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
+         os.path.normpath(os.path.join(identity.root, entry)) for entry in (identity.root, *environment.get("PYTHONPATH", "").split(os.pathsep))))
+     return words[leading:], environment
+diff --git a/skills/codex-advisor/scripts/advisor_consult.py b/skills/codex-advisor/scripts/advisor_consult.py
+index dc288bc3897bd15f8f09e122360412c78fc6a68f..3a51137dfbc4571f458ae954719c9d14b0c93aa6 100755
+--- a/skills/codex-advisor/scripts/advisor_consult.py
++++ b/skills/codex-advisor/scripts/advisor_consult.py
+@@ -207,10 +207,12 @@ def estate_main(argv: list[str] | None = None) -> int:
+     argv_cmd, environment = launch_spec(provider, arguments)
+     os.execvpe(argv_cmd[0], argv_cmd, environment)
+ _FOLDER = (
+-    f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: "
++    f"In {FOLDER}/ at repo-relative paths, extend compatible probe families by kind. "
++    "Share setup once per version, isolate cases and collect every named outcome, including each original failure, before asserting. "
++    "Split at incompatible state or before 30 seconds including setup. One `manifest` line per family: "
+     "`change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
+     "`floor: COMMAND` passes on candidate (original may pass or fail). "
+-    "Print WORKFLOW_RESULT=<JSON> for kept outputs only (no counts/timings) before asserts; `change` names a probe file or directory. "
++    "Print WORKFLOW_RESULT=<JSON> keyed by case for preserved outputs only (no counts/timings) before assertions; `change` names a probe file or directory. "
+     "Each command runs from the root of a clean checkout of tracked files with the probes laid in (of untracked files only dependencies "
+     "installed at the root remain; /tmp is private) and prints at most one `WORKFLOW_COST=<count>`. "
+ )
+@@ -220,7 +222,7 @@ _PREFLIGHT = (
+     + _FOLDER +
+     "Record in your reply: settled readings, deletion scope and reuse verified against the original's deciding source. "
+     "Bind kept behaviour to exact original results, apparent defects included (report them); never write competing production code.\n"
+-    "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. "
++    "The engine compares preserved outputs. Never store a baseline copy. "
+     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
+     "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
+     "Stay brief: profile once, write compact functional and `floor:` probes, verify once. "
+@@ -254,7 +256,7 @@ _FINAL_BASE = (
+     "outside the checkout; return to the lead only with a decision question, when a concrete blocker requires a user decision or cannot be repaired safely. "
+     "Record once below: claims with probe command or decision question, and the repair. "
+     "Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
+-    "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. "
++    "`commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. "
+     "Reply briefly."
+ )
+ 
